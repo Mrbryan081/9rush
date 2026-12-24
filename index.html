@@ -5944,7 +5944,7 @@ class RaceEngine {
             shield: p.shield,
             fury: p.furyT > 0,
             progress: clamp(p.s / this.map.length, 0, 1),
-            countdown: this.mode === "countdown" ? Math.max(0, Math.ceil((this.countdownEnd - now) / 1000)) : 0,
+            countdown: this.mode === "countdown" ? Math.min(3, Math.max(0, Math.ceil((this.countdownEnd - now) / 1000))) : 0,
             message: now < this.messageUntil ? this.message : "",
             coins: this.coins,
             layer: (() => { const info = this.deckInfo(p); return info ? Math.round(info.offset / LAYER_H) : 0; })(),
@@ -6222,7 +6222,9 @@ function npcRacers(count, startSlot, seed) {
   var net = { sb: null, channel: null, role: null, code: "", players: [],
     myId: null, hostId: null, presenceRole: "guest", subscribed: false,
     everSubscribed: false, sendTimer: null, busy: false,
-    joinTimer: null, helloTimer: null, probeTimer: null, lastStartId: null };
+    joinTimer: null, helloTimer: null, probeTimer: null, lastStartId: null,
+    pendingStart: null, preparedId: null, goId: null, currentStart: null,
+    needStartAt: 0, startWatchdog: null };
   function netOnline() { return !!net.role; }
   function mySlot() {
     var me = net.players.find(function (p) { return p.id === net.myId; });
@@ -6293,40 +6295,160 @@ function npcRacers(count, startSlot, seed) {
     else { netSend({ t: "update", name: state.name || "跑手", characterId: state.characterId }, net.hostId); syncOnlineUI(); }
   }
   function startOnlineRace(data, delayMs) {
-    state.race = { seed: data.seed, mapId: data.mapId, challenge: null, online: true, gameMode: data.gameMode || "race" };
-    state.paused = false;
-    engine.setPaused(false);
-    var racers = data.players.slice(0, 8).map(function (p) { // 人數上限 8 人
-      return { name: p.name, characterId: p.characterId,
-        kind: p.id === net.myId ? "player" : "remote", slot: p.slot };
-    });
-    // NPC 數量由房主揀，唔自動補滿；總人數（真人+NPC）最多 8
-    var npcToAdd = data.npcCount === undefined
-      ? Math.max(0, 8 - racers.length) // 舊版房主未有呢個設定，先至照舊補滿
-      : Math.max(0, Math.min(Math.round(data.npcCount) || 0, 8 - racers.length));
-    if (npcToAdd > 0) racers = racers.concat(npcRacers(npcToAdd, racers.length, data.seed));
-    engine.startRace({ mapId: data.mapId, difficulty: data.difficulty, seed: data.seed,
-      racers: racers, startDelayMs: delayMs, gameMode: data.gameMode || "race",
-      weather: data.weather, trapsOn: data.trapsOn, advLives: data.advLives });
-    $("hud-target").classList.add("hidden");
-    show("race");
-    startSendLoop();
+    try {
+      state.race = { seed: data.seed, mapId: data.mapId, challenge: null, online: true, gameMode: data.gameMode || "race" };
+      state.paused = false;
+      engine.setPaused(false);
+      var racers = data.players.slice(0, 8).map(function (p) { // 人數上限 8 人
+        return { name: p.name, characterId: p.characterId,
+          kind: p.id === net.myId ? "player" : "remote", slot: p.slot };
+      });
+      // NPC 數量由房主揀，唔自動補滿；總人數（真人+NPC）最多 8
+      var npcToAdd = data.npcCount === undefined
+        ? Math.max(0, 8 - racers.length) // 舊版房主未有呢個設定，先至照舊補滿
+        : Math.max(0, Math.min(Math.round(data.npcCount) || 0, 8 - racers.length));
+      if (npcToAdd > 0) racers = racers.concat(npcRacers(npcToAdd, racers.length, data.seed));
+      engine.startRace({ mapId: data.mapId, difficulty: data.difficulty, seed: data.seed,
+        racers: racers, startDelayMs: delayMs, gameMode: data.gameMode || "race",
+        weather: data.weather, trapsOn: data.trapsOn, advLives: data.advLives });
+      $("hud-target").classList.add("hidden");
+      show("race");
+      startSendLoop();
+      startStartWatchdog();
+      return true;
+    } catch (e) {
+      // 載入出錯唔好停喺半天吊畫面：返大廳講明，房主補發時可以再試
+      if (window.console) console.error(e);
+      net.preparedId = null; net.goId = null;
+      show("lobby"); syncOnlineUI();
+      onlineStatus("⚠️ 比賽載入出錯，已返大廳；等房主再撳開始，或者離開房間重新入房再試 🙏");
+      return false;
+    }
+  }
+  function ackReady(startId) {
+    if (net.role === "guest") netSend({ t: "ready", startId: startId }, net.hostId);
+  }
+  // 兩段式開賽：房主先 broadcast prepare，全員各自載入賽道、載入完回 ready，
+  // 房主齊人（或等夠 4 秒）先 broadcast go 一齊倒數。以前係單次盲發 start，
+  // 邊個載入慢／漏咗訊息就停喺大廳或者倒數唔郁，睇落就係「開 game 卡住」。
+  function prepareOnlineRace(data) {
+    if (!data || !data.startId || !Array.isArray(data.players)) return false;
+    if (net.preparedId === data.startId && state.screen === "race") { ackReady(data.startId); return true; }
+    // 新 startId = 房主開新一場：就算仲喺上一場／賽果畫面都直接切過去，唔好漏接
+    net.currentStart = data;
+    if (!startOnlineRace(data, 60000)) return false; // 先入賽道等 go，倒數未開始
+    net.preparedId = data.startId; net.goId = null;
+    ackReady(data.startId);
+    return true;
+  }
+  function applyGo(data, delayMs) {
+    if (!data || !data.startId) return;
+    if (net.goId === data.startId) return;
+    if (net.preparedId === data.startId && state.screen === "race" && engine.mode === "countdown") {
+      net.goId = data.startId;
+      engine.countdownEnd = performance.now() + delayMs;
+      engine.raceStartAt = engine.countdownEnd;
+      engine.lastCount = 99;
+      engine.message = ""; engine.messageUntil = 0;
+      onlineStatus("");
+      return;
+    }
+    // 未 prepare 過（漏咗 prepare）或者仲喺上一場：直接載入＋短倒數追返
+    net.currentStart = data;
+    if (startOnlineRace(data, delayMs)) { net.preparedId = data.startId; net.goId = data.startId; }
+  }
+  function clearPendingStart() {
+    if (net.pendingStart) {
+      if (net.pendingStart.resendTimer) clearInterval(net.pendingStart.resendTimer);
+      if (net.pendingStart.goTimer) clearTimeout(net.pendingStart.goTimer);
+      net.pendingStart = null;
+    }
+  }
+  function hostGo() {
+    var pend = net.pendingStart;
+    if (!pend || pend.goAt || net.role !== "host") return;
+    pend.goAt = Date.now();
+    if (pend.resendTimer) { clearInterval(pend.resendTimer); pend.resendTimer = null; }
+    if (pend.goTimer) { clearTimeout(pend.goTimer); pend.goTimer = null; }
+    var goMsg = Object.assign({}, pend.data, { t: "go", delayMs: 3200 });
+    var legacyMsg = Object.assign({}, pend.data, { t: "start", delayMs: 3200 }); // 舊版房客只識 start
+    broadcast(goMsg); broadcast(legacyMsg);
+    setTimeout(function () { if (net.role === "host") { broadcast(goMsg); broadcast(legacyMsg); } }, 800);
+    applyGo(pend.data, 3400);
   }
   function hostStart() {
     if (net.role !== "host") return;
+    if (state.screen === "race") return; // 連撳兩下唔好重開兩次
+    if (net.pendingStart && !net.pendingStart.goAt) return; // 準備中
+    clearPendingStart();
     syncSelf();
-    var data = { t: "start", startId: newNetId(), seed: Math.floor(Math.random() * 1e9) + 1,
+    var data = { t: "prepare", startId: newNetId(), seed: Math.floor(Math.random() * 1e9) + 1,
       mapId: state.mapId, difficulty: state.difficulty, gameMode: state.gameMode,
       weather: state.weather, trapsOn: state.trapsOn, advLives: state.advLives,
       npcCount: effectiveNpcCount(net.players.length), players: net.players.slice() };
     net.lastStartId = data.startId;
-    broadcast(data);
-    // 補發一次，驚有朋友啱啱重連漏咗（朋友會用 startId 去重，唔會重開）
-    setTimeout(function () { if (net.role === "host") broadcast(data); }, 700);
-    startOnlineRace(data, 4200);
+    net.currentStart = data;
+    net.pendingStart = { data: data, acks: {}, goAt: 0, resendTimer: null, goTimer: null };
+    broadcast(data); // 先俾房客平行載入，房主自己跟住載入
+    if (!prepareOnlineRace(data)) { clearPendingStart(); return; }
+    // 未齊 ready 就補發 prepare（漏訊息／啱啱重連嘅房客都追得返，佢哋會用 startId 去重）
+    net.pendingStart.resendTimer = setInterval(function () {
+      if (!net.pendingStart || net.pendingStart.goAt) return;
+      broadcast(net.pendingStart.data);
+    }, 900);
+    // 等齊 ready 或者最多等 4 秒就起跑，唔會因為一個人載入慢卡死全房
+    net.pendingStart.goTimer = setTimeout(hostGo, 4000);
+    if (net.players.length < 2) hostGo();
+  }
+  function hostOnReady(fromId, msg) {
+    var pend = net.pendingStart;
+    if (!pend || msg.startId !== pend.data.startId) return;
+    pend.acks[fromId] = 1;
+    if (pend.goAt) {
+      // 已經起跑先載入完：即刻補 go 俾佢，短倒數追返
+      netSend(Object.assign({}, pend.data, { t: "go", delayMs: 1000 }), fromId);
+      return;
+    }
+    var guests = net.players.filter(function (p) { return p.id !== net.myId; });
+    if (guests.every(function (p) { return pend.acks[p.id]; })) hostGo();
+  }
+  function hostResendStart(toId) {
+    var data = net.pendingStart ? net.pendingStart.data : net.currentStart;
+    if (!data) return;
+    netSend(data, toId);
+    if (net.pendingStart && net.pendingStart.goAt) {
+      setTimeout(function () {
+        netSend(Object.assign({}, data, { t: "go", delayMs: 1200 }), toId);
+      }, 500);
+    }
+  }
+  function requestStartIfNeeded(startId) {
+    if (net.role !== "guest" || !startId || net.goId === startId) return;
+    if (state.screen !== "lobby" && state.screen !== "results"
+        && !(state.screen === "race" && net.preparedId === startId && !net.goId)) return;
+    var now = Date.now();
+    if (now - net.needStartAt < 1500) return;
+    net.needStartAt = now;
+    netSend({ t: "need-start", startId: startId }, net.hostId);
+  }
+  function startStartWatchdog() {
+    if (net.startWatchdog) return;
+    net.startWatchdog = setInterval(function () {
+      if (!netOnline()) return;
+      // 倒數夠鐘但畫面幀卡住未行 step：推佢一把，唔好停喺倒數
+      if (state.screen === "race" && engine.mode === "countdown" && net.goId
+          && performance.now() > engine.countdownEnd + 400) {
+        engine.countdownEnd = performance.now() - 1;
+      }
+      // 載入完等 go 等太耐（go 漏咗）：主動向房主追討
+      if (net.role === "guest" && state.screen === "race" && net.preparedId && !net.goId) {
+        requestStartIfNeeded(net.preparedId);
+      }
+    }, 500);
   }
   function applyRemotePos(fromId, snap) {
-    if (!snap || (state.screen !== "race" && state.screen !== "results")) return;
+    if (!snap || !isFinite(snap.s) || !isFinite(snap.x) || !isFinite(snap.y)
+        || (state.screen !== "race" && state.screen !== "results")) return;
     var p = net.players.find(function (x) { return x.id === fromId; });
     if (!p || p.id === net.myId) return;
     engine.setRemoteStates([{ slot: p.slot, s: snap.s, x: snap.x, y: snap.y, speed: snap.speed,
@@ -6339,7 +6461,9 @@ function npcRacers(count, startSlot, seed) {
     // 10Hz：8 人全房都係 80 訊息/秒，唔超 Supabase 免費版上限
     net.sendTimer = setInterval(function () {
       if (!netOnline() || (state.screen !== "race" && state.screen !== "results")) return;
-      broadcast({ t: "pos", slot: mySlot(), snap: engine.playerSnapshot() });
+      if (state.screen === "race" && engine.mode !== "racing") return; // 準備／倒數唔使洗版
+      broadcast({ t: "pos", slot: mySlot(), startId: net.goId || net.lastStartId,
+        snap: engine.playerSnapshot() });
     }, 100);
   }
   function clearNetTimers() {
@@ -6355,7 +6479,10 @@ function npcRacers(count, startSlot, seed) {
   }
   function leaveRoom(msg) {
     cleanupChannel();
+    clearPendingStart();
     if (net.sendTimer) { clearInterval(net.sendTimer); net.sendTimer = null; }
+    if (net.startWatchdog) { clearInterval(net.startWatchdog); net.startWatchdog = null; }
+    net.preparedId = null; net.goId = null; net.currentStart = null;
     net.role = null; net.code = ""; net.players = []; net.myId = null;
     net.hostId = null; net.busy = false; net.lastStartId = null;
     $("btn-create-room").disabled = false;
@@ -6516,7 +6643,21 @@ function npcRacers(count, startSlot, seed) {
     });
   }
   function hostOnData(fromId, msg) {
+    if (msg.t === "ready") { hostOnReady(fromId, msg); return; }
+    if (msg.t === "need-start") { hostResendStart(fromId); return; }
     if (msg.t === "hello") {
+      if (state.screen === "race" || state.screen === "results") {
+        // 比賽中重連：唔好 broadcast 大廳打亂全房，淨係補返開賽訊息俾佢
+        var known = net.players.find(function (p) { return p.id === fromId; });
+        if (known) { hostResendStart(fromId); return; }
+        if (net.players.length >= 8) { netSend({ t: "full" }, fromId); return; }
+        net.players.push({ id: fromId, name: String(msg.name || "朋友").slice(0, 10),
+          characterId: msg.characterId || "momo", slot: net.players.length });
+        netSend({ t: "lobby", players: net.players, mapId: state.mapId, difficulty: state.difficulty,
+          gameMode: state.gameMode, npcCount: state.npcCount, weather: state.weather,
+          trapsOn: state.trapsOn, advLives: state.advLives }, fromId);
+        return;
+      }
       var existing = net.players.find(function (p) { return p.id === fromId; });
       if (!existing && net.players.length >= 8) {
         netSend({ t: "full" }, fromId);
@@ -6579,11 +6720,19 @@ function npcRacers(count, startSlot, seed) {
       if (!netOnline()) leaveRoom("房間已經滿咗（8 人），等下一場啦 🙏");
       return;
     }
-    if (msg.t === "pos") { applyRemotePos(fromId, msg.snap); return; }
+    if (msg.t === "pos") {
+      // 收到位置但自己未開賽＝漏咗開賽訊息：向房主追討，唔好停喺大廳等
+      if (msg.startId && msg.startId !== net.goId) requestStartIfNeeded(msg.startId);
+      applyRemotePos(fromId, msg.snap); return;
+    }
     if (msg.t === "rescue") { if (msg.slot === mySlot()) engine.applyRemoteRescue(); return; }
     // lobby / start 只信房主
     if (net.hostId && fromId !== net.hostId) return;
     if (msg.t === "lobby") {
+      if (state.screen === "race" || state.screen === "results") {
+        if (Array.isArray(msg.players)) net.players = msg.players; // 比賽中唔重畫大廳
+        return;
+      }
       var first = !netOnline();
       net.role = "guest"; net.hostId = fromId; net.busy = false;
       clearNetTimers();
@@ -6599,11 +6748,16 @@ function npcRacers(count, startSlot, seed) {
       renderMaps(); renderDiffs(); renderModes(); renderOptions();
       if (first) { onlineStatus("🎉 入房成功！等房主開始"); refreshPreview(); }
       syncOnlineUI();
-    } else if (msg.t === "start") {
-      if (!netOnline() || msg.startId === net.lastStartId) return;
+    } else if (msg.t === "prepare") {
+      if (!netOnline()) return;
       net.lastStartId = msg.startId;
       onlineStatus("");
-      startOnlineRace(msg, 4000);
+      prepareOnlineRace(msg);
+    } else if (msg.t === "go" || msg.t === "start") {
+      if (!netOnline() || net.goId === msg.startId) return;
+      net.lastStartId = msg.startId;
+      onlineStatus("");
+      applyGo(msg, Math.max(600, Math.min(4000, Math.round(msg.delayMs) || 3200)));
     }
   }
 
@@ -6878,7 +7032,10 @@ function npcRacers(count, startSlot, seed) {
     af.classList.toggle("full", h.anger >= 1);
     $("anger-label").textContent = "🔥 怒氣" + (h.anger >= 1 ? "（滿！）" : "");
     var cd = $("countdown");
-    if (h.countdown > 0) {
+    var waitingGo = (typeof net !== "undefined" && net && net.preparedId && !net.goId
+      && typeof state !== "undefined" && state.screen === "race");
+    if (waitingGo) { cd.classList.add("hidden"); lastCountShown = -1; }
+    else if (h.countdown > 0) {
       cd.classList.remove("hidden");
       if (h.countdown !== lastCountShown) {
         lastCountShown = h.countdown;
@@ -6888,7 +7045,8 @@ function npcRacers(count, startSlot, seed) {
       }
     } else { cd.classList.add("hidden"); lastCountShown = -1; }
     var msg = $("hud-msg");
-    if (h.message && h.countdown === 0) { msg.textContent = h.message; msg.classList.remove("hidden"); }
+    if (waitingGo) { msg.textContent = "⏳ 載入完成，等全員起跑…"; msg.classList.remove("hidden"); }
+    else if (h.message && h.countdown === 0) { msg.textContent = h.message; msg.classList.remove("hidden"); }
     else msg.classList.add("hidden");
     var itemBtn = $("ctl-item");
     itemBtn.textContent = h.item ? ITEM_INFO[h.item].icon : "🎁";
@@ -7432,6 +7590,8 @@ function npcRacers(count, startSlot, seed) {
     startRace(state.race ? state.race.challenge : null);
   });
   function toLobby() {
+    clearPendingStart();
+    net.preparedId = null; net.goId = null;
     pruneOfflinePlayers();
     state.paused = false;
     engine.setPaused(false);
